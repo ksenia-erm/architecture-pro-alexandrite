@@ -1,0 +1,62 @@
+@startuml
+participant OperatorUI
+participant ShopAPI
+participant OrderService
+participant Redis
+participant DB
+participant RabbitMQ
+participant ProjectionUpdater
+participant MESWorker
+participant PriceStore
+
+
+== READ: Открытие дашборда/списка заказов ==
+OperatorUI -> ShopAPI : GET /mes/orders?filter=... (request_id)
+ShopAPI -> Redis : ZREVRANGE orders:sortedset -> order_ids
+alt cache hit
+Redis -> ShopAPI : [order summaries]
+ShopAPI -> OperatorUI : 200 + cached data
+else cache miss
+ShopAPI -> OrderService : query DB for orders
+OrderService -> DB : SELECT ...
+DB -> OrderService : rows
+OrderService -> Redis : populate orders:sortedset & order:{id}
+OrderService -> ShopAPI : data
+ShopAPI -> OperatorUI : 200 + fresh data
+end
+
+
+== WRITE: Оператор меняет статус заказа ==
+OperatorUI -> ShopAPI : POST /orders/{id}/status {to:MANUFACTURING_STARTED}
+ShopAPI -> OrderService : Update status in DB (transaction)
+OrderService -> DB : UPDATE orders SET status=...
+DB -> OrderService : ACK
+OrderService -> RabbitMQ : publish OrderStatusChanged(order_id, from, to)
+OrderService -> Redis : DEL order:{order_id} -- invalidate key
+ShopAPI -> OperatorUI : 202 Accepted
+
+
+== ProjectionUpdater reacts ==
+ProjectionUpdater -> RabbitMQ : consume OrderStatusChanged
+ProjectionUpdater -> DB : fetch order summary
+ProjectionUpdater -> Redis : HSET order:{order_id} ...; ZADD orders:sortedset
+
+
+== PRICE: request price (memoization) ==
+OperatorUI -> ShopAPI : POST /orders/{id}/price-query
+ShopAPI -> OrderService : record request
+OrderService -> MESWorker : enqueue price job (job with file_hash)
+MESWorker -> PriceStore : SELECT by file_hash+options
+alt found in PriceStore
+PriceStore -> MESWorker : price (and validity)
+MESWorker -> Redis : SET price:result:{hash} (short TTL)
+MESWorker -> OrderService : publish PriceCalculated
+else not found
+MESWorker -> MESWorker : compute price (long)
+MESWorker -> PriceStore : INSERT price
+MESWorker -> Redis : SET price:result:{hash}
+MESWorker -> OrderService : publish PriceCalculated
+end
+
+
+@enduml
